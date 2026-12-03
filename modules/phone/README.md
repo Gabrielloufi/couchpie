@@ -44,8 +44,13 @@ asks for the person's name and an avatar.
   so it knows whom it's talking to. The name is what the person typed, not a login.
 - **Avatars:** initials on a color, for now. The profile's `avatar` has a `kind`, so pictures
   (`"picture"`) can come later. The "Foto ou desenho" button is there, off.
-- **Through tailscale serve:** phones have no MAC that the Pi can see (they all arrive from
-  127.0.0.1), so there's no profile.
+- **Through tailscale serve (the tailnet):** phones have no MAC the Pi can see (they all arrive
+  from 127.0.0.1), but `tailscale serve` says who it is: the profile is kept by the Tailscale login
+  (`tailscale:<login>` in the same file) and starts with the first name Tailscale gives.
+  - The assistant gets "(quem fala: Nome, pelo controle do celular, com login do Tailscale)",
+    and each login has its own conversation (by phone they would all be 127.0.0.1).
+  - The header is believed only from 127.0.0.1, where `tailscale serve` connects from. The remote
+    also answers on the local network, where anyone could send that header straight to it.
 
 ## The "Controle Remoto" tile
 
