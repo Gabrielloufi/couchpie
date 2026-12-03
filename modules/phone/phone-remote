@@ -41,8 +41,13 @@ the Wi-Fi.
 Profiles. A phone's name and avatar are kept by its MAC address (phones use one per Wi-Fi
 network), in ~/.local/state/couchpie/phones.json, so the page greets it by name next time. The
 name is what the person typed, not a login. Avatars are initials on a color for now; the
-"avatar" object has a "kind" so pictures can come later. Phones reached without a MAC (through
-tailscale serve) have no profile.
+"avatar" object has a "kind" so pictures can come later.
+
+On the tailnet (through tailscale serve) a phone has no MAC here, but `tailscale serve` says who
+it is (Tailscale-User-Login): the profile is kept by that login instead, starting with the first
+name Tailscale gives, and the assistant is told it's a real login. That header is believed only
+from 127.0.0.1, where tailscale serve connects from; anyone on the local network could send it
+straight to this server.
 
 The voice assistant. The page records the phone's microphone; this program asks the assistant
 through OpenAI-style endpoints: speech to text, the chat, text to speech. The defaults are PiPA's,
@@ -84,6 +89,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from email.header import decode_header, make_header
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -346,9 +352,11 @@ def assistant_available():
         return False
 
 
-def ask_assistant(text, phone, name=""):
-    session = "celular-" + re.sub(r"[^0-9a-zA-Z.]", "", phone)  # one conversation per phone
-    if name:  # who's talking, as the phone's profile says (typed by the person, not a login)
+def ask_assistant(text, phone, name="", verified=False):
+    session = "celular-" + re.sub(r"[^0-9a-zA-Z.]", "", phone)  # one conversation per phone (or login)
+    if name and verified:  # the tailnet's login: really that person
+        text = f"(quem fala: {name}, pelo controle do celular, com login do Tailscale) {text}"
+    elif name:  # who's talking, as the phone's profile says (typed by the person, not a login)
         text = f"(quem fala: {name}, pelo controle do celular) {text}"
     body = {"model": "pipa", "user": session, "messages": [{"role": "user", "content": text}]}
     reply = json.loads(api(CHAT_URL + "/chat/completions", body, timeout=300))
@@ -801,10 +809,30 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_address[0].removeprefix("::ffff:")
         return client_mac(ip) or ip
 
+    def tailnet_login(self):
+        """The Tailscale login tailscale serve adds, believed only from 127.0.0.1 (where serve
+        connects from): anyone on the local network could send the header straight here."""
+        if self.client_address[0].removeprefix("::ffff:") not in ("127.0.0.1", "::1"):
+            return ""
+        return (self.headers.get("Tailscale-User-Login") or "").strip().lower()
+
     def profile_key(self):
-        """The phone's MAC, which its profile is kept by; None when it isn't on a local network
-        (through tailscale serve every phone is 127.0.0.1)."""
+        """What the profile is kept by: the Tailscale login on the tailnet, else the phone's MAC;
+        None on neither (the Pi's own browser)."""
+        login = self.tailnet_login()
+        if login:
+            return "tailscale:" + login
         return client_mac(self.client_address[0].removeprefix("::ffff:"))
+
+    def tailnet_profile(self, key):
+        """A tailnet login's first visit: a profile from the name Tailscale gives."""
+        try:
+            full = str(make_header(decode_header(self.headers.get("Tailscale-User-Name") or "")))
+        except (ValueError, LookupError):
+            full = ""
+        name = (full.split() or [key.removeprefix("tailscale:").split("@")[0]])[0]
+        color = COLORS[int(hashlib.sha1(key.encode()).hexdigest(), 16) % len(COLORS)]
+        return save_profile(key, *clean_profile({"name": name, "avatar": {"color": color}}))
 
     def json_body(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -818,7 +846,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_profile(self, status=HTTPStatus.OK, error=None):
         key = self.profile_key()
-        data = {"known": bool(key), "profile": load_profiles().get(key) if key else None, "colors": COLORS}
+        profile = load_profiles().get(key) if key else None
+        if key and profile is None and key.startswith("tailscale:"):
+            profile = self.tailnet_profile(key)
+        data = {"known": bool(key), "profile": profile, "colors": COLORS}
         if error:
             data["error"] = error
         self.reply(status, json.dumps(data, ensure_ascii=False), "application/json; charset=utf-8")
@@ -941,7 +972,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(HTTPStatus.NOT_FOUND, json.dumps({"error": "not here"}), "application/json")
             key = self.profile_key()
             name = (load_profiles().get(key) or {}).get("name", "") if key else ""
-            answer = ask_assistant(heard, self.phone(), name) if heard else ""
+            # On the tailnet every phone is 127.0.0.1: the login keeps each person's conversation apart
+            answer = ask_assistant(heard, key or self.phone(), name, verified=bool(self.tailnet_login())) if heard else ""
         except urllib.error.HTTPError as err:
             detail = err.read().decode(errors="replace")[-200:]
             return self.reply(HTTPStatus.BAD_GATEWAY, json.dumps({"error": f"{err.code}: {detail}"}), "application/json")
